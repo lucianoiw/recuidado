@@ -16,6 +16,17 @@ Projeto do Hack Brasil 2026, trilha Saúde e bem-estar. Toda a demonstração us
 - Painel de monitoria ao vivo (público, sem login): https://us.posthog.com/shared/agEAVqAn6xCM9GgdRycesljavVRvLg
 - Como a monitoria funciona: [docs/monitoring.md](docs/monitoring.md)
 
+## Para quem avalia
+
+Onde está cada ponto, para ler em um minuto:
+
+- **Arquitetura.** App instalável (PWA) em Next.js 16 para a família e para a Dona Maria, API em NestJS 12, worker da fila de doses (BullMQ no Redis), serviço de voz, servidor MCP e um Asterisk, com PostgreSQL. Cada parte é um serviço próprio no Coolify. Diagrama e tabela em [Arquitetura](#arquitetura).
+- **Onde o Claude trabalha.** O Claude Opus 5.5 lê a foto da receita, inclusive manuscrita, e devolve cada remédio em formato estruturado, marcando o que a família precisa conferir (`packages/prescription-reader`). O Claude Sonnet 5.5 lê a transcrição da ligação quando o modelo de voz não registrou a resposta, tanto na ligação para a Dona Maria quanto na ligação para a farmácia. O servidor MCP deixa a família perguntar ao Claude, ou a outro assistente, se a mãe tomou o remédio. A OpenAI aparece em um lugar só: a voz em tempo real (GPT-Live), porque é ela que disca por SIP.
+- **Telefonia.** A ligação sai pela Nvoip, operadora SIP brasileira, com um Asterisk nosso no meio. Como cada parte se liga: [Telefonia: Nvoip e GPT-Live](#telefonia-nvoip-e-gpt-live).
+- **Segurança clínica.** O que a IA faz, o que ela nunca faz e o que acontece quando a dose não é confirmada: [Segurança clínica](#segurança-clínica).
+- **Custos medidos em produção.** Ligação de lembrete: R$ 0,75 em média (US$ 0,134, 23 ligações, 66 s), 65% da linha Nvoip e 35% da voz. Leitura de receita: cerca de US$ 0,06. Todo uso pago vira um evento `usage_cost` no PostHog com o id da família, e o painel "Recuidado: custo por família" soma por família e por dia. Detalhes em [Resultados medidos](#resultados-medidos) e [Custo de cada uso, por família](#custo-de-cada-uso-por-família-13112026).
+- **Preço.** Recuidado Família, R$ 19,90 por mês com 7 dias grátis. Lembrete, leitura de receita e divisão da conta são grátis; a ligação é a parte paga. Contas em [Números de negócio](#números-de-negócio-16112026).
+
 ## Como testar
 
 **Sem login, em 2 minutos**
@@ -51,6 +62,21 @@ As ligações (para ela, para a família e para a farmácia) saem só para telef
 - **MCP para qualquer assistente de IA.** Claude, ChatGPT ou outro agente consulta o plano, as doses e os avisos da família por conversa. Ver [Servidor MCP](#servidor-mcp).
 - **Login sem senha e a mãe sem cadastro.** O filho entra com o e-mail (código de 6 números ou link, pelo Resend). Os irmãos são convidados por e-mail. A mãe não se cadastra: o filho manda um link e o celular dela abre o app dela. Ver [Login e os dois celulares](#login-e-os-dois-celulares).
 - **Monitoria completa.** Logs, erros, eventos, traces da IA e replay das telas em um só lugar (PostHog).
+
+## Segurança clínica
+
+O Recuidado lembra, confirma e avisa. A decisão clínica fica com o médico e com a família. Cada regra abaixo está no código, com o arquivo indicado.
+
+- **A IA transcreve a receita, não julga.** O prompt da leitura manda informar o que está escrito, sem corrigir, completar ou questionar dose, remédio ou frequência, e nunca inventar o que não está na foto (`packages/prescription-reader/src/prompt.ts`). O que está ilegível, ambíguo ou parece errado volta marcado (`needs_review`) com o motivo em português. A família confere tudo na tela "Confira o que eu li" antes de salvar, e só então os horários viram lembrete. No ensaio de 19/11, uma receita sintética com Losartana e Sacubitril valsartana juntos voltou com o aviso de que os dois agem no mesmo sistema e que valia confirmar com a médica; o app não mudou nada sozinho.
+- **Nenhuma mudança de dose, nenhum conselho de saúde.** A IA não faz diagnóstico, não recomenda tratamento e não altera dose. Na ligação, o prompt proíbe conselho de saúde (`apps/voice/src/prompt.ts`): se ela diz que não está bem, a IA só diz que vai avisar a família. Na ligação para a farmácia, a IA não fala de tratamento nem de dose e não compra nada (`apps/voice/src/pharmacy-prompt.ts`). Se ela diz no app que não tomou uma dose de mais cedo, o app só anota, sem orientar nada.
+- **Tomou só quando ela diz que tomou.** Na ligação, conta como tomado apenas uma resposta clara ("tomei", "já tomei"). "Tá bom", "é" ou "uhum" não contam, e a IA pergunta de novo. No app, a confirmação é o toque dela em "Tomei". O que não deu para entender fica como "sem resposta clara", nunca como "tomou".
+- **Escada quando a dose não é confirmada.** Push no horário com o botão "Tomei". Sem confirmação em 15 minutos, ligação de voz. Se ela diz que ainda não tomou, a IA pede com gentileza para tomar agora e liga de novo 15 minutos depois. Se continua sem confirmação, ou ela não atende, a família recebe push e e-mail, e o primeiro contato recebe uma ligação calma; se ele não atende, a Recuidado liga para o próximo filho. Mesmo que a ligação falhe e não devolva resultado, a fila já tem um aviso para a família agendado (30 minutos depois da última ligação). Todos os tempos são configuráveis (`packages/core/src/doses/doses.queue.ts`).
+- **Emergência.** Queda, dor no peito, falta de ar, desmaio ou fraqueza a ponto de não levantar: a IA para de falar do remédio, diz que vai avisar a família e desliga, para a linha dela ficar livre. A família recebe um push urgente. O primeiro contato recebe uma ligação com um resumo do que ela disse e o pedido de ligar para ela e, se for grave, para o SAMU (192). Se ele não atende ou cai na caixa postal, a Recuidado liga para o próximo filho. Dez minutos depois, liga de volta para ela, até 3 vezes. Se ela não atende depois de uma emergência, o recado para a família também cita o SAMU. Detalhes em [Ligação para a Dona Maria](#ligação-para-a-dona-maria).
+- **Qualquer queixa chega à família.** Cansaço, tontura ou dor viram aviso com as palavras dela. Cansaço sozinho não dispara a ligação de emergência, para não virar alarme falso.
+- **Foto do remédio que ela tem em casa.** A tela dela nunca mostra foto genérica de comprimido, porque outro laboratório tem outra cor e outro formato. Ver [Foto do remédio](#foto-do-remédio).
+- **Consentimento.** Dado de saúde é sensível (LGPD, art. 11). A família declara no cadastro e a pessoa cuidada aceita no primeiro acesso ao app dela; sem aceite, o Recuidado não liga (`packages/core/src/privacy/consent.ts`). A assistente diz que é uma assistente virtual na primeira frase. Retenção, exportação e exclusão em [Segurança e privacidade](#segurança-e-privacidade).
+- **Dados sintéticos.** A Dona Maria, a família e as receitas da demo são fictícias. As ligações do painel usam paciente e farmácias simuladas por outra IA. A única voz real é a da ligação do vídeo: a mãe do Luciano, que aceitou aparecer.
+- **Limites conhecidos.** O app não sabe a janela segura de cada remédio: o pedido de "tomar agora" acontece só na ligação, até cerca de 30 minutos depois do horário, e não há regra por remédio. Antes de usuário real ainda falta confirmar a dose e o aceite pelo link dela com mais do que o id (hoje basta o id da dose ou da paciente) e pedir retenção zero aos provedores de IA.
 
 ## Impacto
 
@@ -109,7 +135,7 @@ flowchart LR
   A -- pede ligação --> V
   V --> G
   G -- SIP TLS/SRTP --> K
-  K -- SIP G.711 --> N
+  K -- SIP UDP, G.711 --> N
   N --> T
   V -- resultado --> A
   W -.-> H
@@ -129,6 +155,20 @@ flowchart LR
 | `packages/data` | Coleta e cruzamento de dados públicos de remédios e farmácias. | Scripts Node, Firecrawl |
 | `packages/core` | O que a API e o worker usam os dois: validação do ambiente, schema do banco, a fila e os serviços de cada passo (dose, pedido de ligação, aviso, push, e-mail, estoque). Uma implementação de cada passo; cada app importa só de `@recuidado/core`. | NestJS 12, Drizzle, BullMQ |
 | `packages/telemetry` | Eventos, erros, traces de IA e exportação de logs para o PostHog. | posthog-node, OTLP |
+
+## Telefonia: Nvoip e GPT-Live
+
+A ligação é uma ligação telefônica comum: toca no celular ou no fixo dela, sem app e sem internet do lado dela. São três peças, nesta ordem:
+
+1. **OpenAI GPT-Live** (voz `bossa`, português do Brasil) conduz a conversa e disca por SIP. Ele exige SIP com TLS, mídia com SRTP (SDES) e áudio Opus.
+2. **Asterisk na nossa VPS** (`deploy/asterisk`) recebe essa chamada na porta 5061 (TLS, SRTP obrigatório) e converte o áudio de Opus para G.711. Antes de discar, ele confere de novo se o número está na lista de liberados (`CALL_ALLOWED_NUMBERS`). Ele também grava a ligação para o painel e atende as farmácias e pacientes simuladas dos testes, sem sair para a rede.
+3. **Nvoip** é a operadora. O Asterisk se registra como ramal SIP na Nvoip (`app.nvoip.com.br`, autenticação digest, G.711 ulaw/alaw), e a Nvoip entrega a chamada na rede telefônica. O número que aparece para quem atende (Bina) é um número virtual (DID) da Nvoip com DDD 11, sempre o mesmo. As teclas da URA das farmácias passam pela Nvoip como DTMF (RFC 4733). Ligações recebidas nesse número não são atendidas.
+
+**Por que o Asterisk no meio.** O tronco da Nvoip usa G.711 e o GPT-Live pede Opus com SRTP. O Asterisk faz a ponte, e o resto do sistema só conhece o serviço de voz.
+
+**Medido.** Primeira ligação real ponta a ponta em 11/11/2026 (GPT-Live, Asterisk, Nvoip, celular). A linha Nvoip custa R$ 0,45 por minuto para celular (plano Free) e é cobrada só pelo tempo atendido. É 65% do custo do lembrete (R$ 0,75 em média). Suposição ainda não confirmada com a Nvoip: cobrança mínima de 30 s e depois a cada 6 s.
+
+**O que falta.** O trecho da OpenAI até o Asterisk é cifrado (TLS e SRTP). O trecho do Asterisk até a Nvoip hoje é SIP sobre UDP, porta 5060, sem cifra. A Nvoip aceita SIP com TLS na porta 5061; ligar esse trecho é o próximo passo, e SRTP com a Nvoip ainda não foi testado.
 
 ## Servidor MCP
 
@@ -249,13 +289,13 @@ Cada aviso diz por onde chegou ("Notificação em 2 celulares e e-mail para 2 pe
 Uma conversa curta e calorosa, feita para uma pessoa idosa ao telefone.
 
 - **Roteiro (revisado frase por frase pelo Luciano em 11/11).** "Oi, Dona Maria, bom dia! Aqui é a assistente virtual da Recuidado. Como a senhora está?". Ela responde, a IA reage curto ("Que bom!", e "Estou bem também, obrigada" só se ela perguntar) e pergunta "A senhora já tomou a Losartana das duas da tarde?". O horário é dito por extenso ("das duas da tarde"), porque "às 14:00" soa como se perguntasse se tomou exatamente naquela hora. Com 3 ou mais remédios no horário, pergunta pelos "remédios das duas da tarde" em vez de ler a lista. Para ela a IA diz "remédio", nunca "medicamento". Se tomou: "Obrigada, tchau!". O nome dela aparece só na saudação e no começo da resposta: no teste de 11/11, repetir "Dona Maria" em toda frase soou artificial.
-- **Conversa por objetivo, sem frase ditada (decisão do Luciano, 13/11).** Os testes de 13/11 mostraram que ditar frases piorava a ligação: o código mandava "diga agora, exatamente: ..." e o modelo repetia o que já tinha dito ("Tá bom. Tá bom"), ficava calado depois de "Entendi.", cantarolava, e falava "ela tá bem sim" depois do tchau. A pesquisa na documentação do GPT-Live (e o suporte da OpenAI, 13/11) confirmou que não existe parâmetro de temperatura nem modo "fale só o texto". Agora o prompt segue o modelo oficial da OpenAI (papel, objetivo, política de backchannel, de interrupção e de delegação) e dá à IA um objetivo: saber como ela está, se tomou o remédio, pedir com gentileza para tomar agora se não tomou, avisar a família se ela não está bem, e se despedir do jeito dela, com "tchau". O código nunca dita uma frase. Regras fixas: não inventar nada, não dar conselho de saúde, só palavras (nada de cantarolar). A saudação continua igual e gravada (ela abre a ligação sem silêncio). As frases da lista abaixo são exemplos do tom, não texto fixo.
+- **Conversa por objetivo, sem frase ditada (decisão do Luciano, 13/11).** Os testes de 13/11 mostraram que ditar frases piorava a ligação: o código mandava "diga agora, exatamente: ..." e o modelo repetia o que já tinha dito ("Tá bom. Tá bom"), ficava calado depois de "Entendi.", cantarolava, e falava "ela tá bem sim" depois do tchau. A pesquisa na documentação do GPT-Live (e o suporte da OpenAI, 13/11) confirmou que não existe parâmetro de temperatura nem modo "fale só o texto". Agora o prompt segue o modelo oficial da OpenAI (papel, objetivo, política de backchannel, de interrupção e de delegação) e dá à IA um objetivo: saber como ela está, se tomou o remédio, pedir com gentileza para tomar agora se não tomou, avisar a família se ela não está bem, e se despedir do jeito dela, com "tchau". O código nunca dita uma frase. Regras fixas: não inventar nada, não dar conselho de saúde, só palavras (nada de cantarolar). A saudação continua igual (até 25/11 ela era gravada; ver "Sem silêncio no começo"). As frases da lista abaixo são exemplos do tom, não texto fixo.
 - **Quem desliga.** Depois do tchau da IA, o serviço de voz espera 5 s (a transcrição da IA chega antes de o áudio acabar). Se ela responde com uma despedida ("tchau", "obrigada", "tá bom") e nada mais, desliga 3 s depois; se depois da despedida ela continua falando ("tá bom, mas antes, o meu neto vem domingo"), a ligação segue e a IA responde. Silêncio na linha antes do tchau: a IA recebe até dois lembretes do objetivo (o primeiro pergunta de novo; o segundo diz que a família vai confirmar e se despede, sem assumir que ela tomou), e só então a ligação acaba. A resposta não precisa estar gravada para desligar: se o modelo não gravou, a API lê da transcrição. Medido em 3 rodadas com a Dona Maria simulada (13 e 14/11): ela foi cortada no meio da frase com esperas de 3 s e 1,5 s; com as atuais, não.
 - **Resposta não gravada.** Se a ligação termina sem o modelo registrar a resposta, o Claude (Sonnet 5.5) lê a transcrição na API, como já fazia na farmácia (`apps/api/src/voice/dose-transcript-reader.ts`). Na ligação de volta depois de uma emergência, "não deu para entender" nunca vira "ainda não está bem": a família recebe um push com as palavras dela e ninguém recebe ligação. No teste de 13/11 uma resposta não entendida fez a Recuidado ligar para o filho dizendo que ela continuava mal.
 - **Dona Maria simulada.** Para testar sem ligar para ninguém, o Asterisk tem pacientes simuladas (`apps/voice/src/sim-patient.ts`): `+550000000002N` é o cenário N (1: tomou e quer conversar depois do tchau; 2: não tomou e toma durante a ligação; 3: queda e, na ligação de volta, melhor; 4: ouve mal e responde vago; 5: o filho Carlos, para a ligação de aviso). Uma segunda sessão do GPT-Live faz o papel dela, como nas farmácias simuladas.
 - **Senhor ou senhora.** O cadastro tem "Na ligação, a assistente fala: A senhora / O senhor" (`members.gender`, padrão senhora). Muda o tratamento nas falas para ele e o "ele/ela" na fala para o filho.
 - **Ainda não tomou.** A IA pede "A senhora pode tomar agora, por favor?". Se ela confirma na hora, conta como tomado. Se não, "Tá bom, Dona Maria, daqui a pouco eu ligo para confirmar. Obrigada, tchau!", e a Recuidado liga de novo depois de `DOSE_RECALL_MINUTES` (15 min): "Oi, Dona Maria! É a assistente virtual da Recuidado de novo. A senhora já tomou a Losartana das duas da tarde?". Só se na segunda ligação ela ainda não tomou ("Tá bom, Dona Maria. Não esqueça de tomar, viu? Obrigada, tchau!") a família é avisada. Avaliamos ficar na linha esperando ela tomar e descartamos: custa minuto, deixa silêncio na ligação e o modelo tende a desligar ou falar sem necessidade. A ligação do modo demo (2 min) não tem segunda ligação, para o vídeo caber no tempo.
-- **Sem silêncio no começo.** O GPT-Live leva cerca de 3,6 s para começar a falar depois que a pessoa atende (medido). Na primeira ligação, o serviço de voz grava a saudação na própria voz da IA. Nas seguintes, toca essa gravação no instante em que ela atende, e a IA continua a conversa ao vivo. É uma gravação por nome, período (bom dia, boa tarde, boa noite) e voz.
+- **Sem silêncio no começo.** O GPT-Live leva cerca de 3,6 s para começar a falar depois que a pessoa atende (medido). Na primeira ligação, o serviço de voz grava a saudação na própria voz da IA. Nas seguintes, toca essa gravação no instante em que ela atende, e a IA continua a conversa ao vivo. É uma gravação por nome, período (bom dia, boa tarde, boa noite) e voz. Desligado em 25/11 (PR #253): em telefone de verdade, com a saudação gravada, o modelo não ouvia a primeira resposta dela. Hoje a IA fala a saudação ao vivo (`RECORDED_GREETING=false`), e ela leva cerca de 10 segundos para começar depois do "alô".
 - **Sem conta de telefone à toa.** A IA diz o tchau junto com o registro da resposta. Depois espera até 3 s pela despedida dela e desliga 1 s após ela parar de falar, porque muitos idosos não desligam.
 - **Como ela está.** Qualquer queixa, até cansaço ou tontura, vira um aviso por push para a família, com as palavras dela. A IA não dá conselho de saúde: só diz "Poxa. Vou avisar a sua família." e segue para o remédio. Cansaço sozinho não é emergência: idoso diz "tô cansada" com frequência, e ligar para o filho a cada vez seria alarme falso.
 - **Emergência.** Queda, dor no peito, falta de ar, desmaio ou fraqueza a ponto de não levantar: a IA não pergunta do remédio e diz, com calma e nas próprias palavras, que vai avisar a família agora e ligar de volta em alguns minutos (por exemplo: "Vou avisar a sua família agora e já te ligo de volta para saber como a senhora está, tá bom? Até já."). Desliga na hora, para a linha dela ficar livre para o filho ligar.
@@ -348,7 +388,7 @@ O agente não só lembra: ele executa no mundo real. Liga para a farmácia, perg
 
 - **Gravação.** Toda ligação passa pelo Asterisk. Logo que a ligação é criada, o serviço de voz pede pelo AMI um `MixMonitor` no canal da IA (as duas vozes, WAV 16 kHz). É só uma cópia do áudio: a ligação não espera por ela, e a latência da voz não muda. Quando a ligação acaba, o Asterisk envia o arquivo para `POST /call-logs/:sessao/recording` em segundo plano (`deploy/asterisk/upload-recording.sh`), e a API guarda no Cloudflare R2 (`R2_*`), ou no Postgres se o R2 não estiver configurado.
 - **Transcrição da gravação (14/11, PRs #222 e #223).** A transcrição feita na hora pela linha perde pedaços e troca números ("treze" vira "três"). Depois que a gravação é salva, a api manda o WAV ao serviço de voz (`POST /transcriptions`), que transcreve com `gpt-4o-transcribe-diarize` (OpenAI, separa quem fala; cerca de US$ 0,006 por minuto, preço de tabela, não medido aqui). A assistente é quem se apresenta como "assistente virtual da Recuidado"; o resto é o outro lado. Em seguida o Claude lê as respostas da farmácia nessa transcrição e elas passam a valer (`answersSource = recording`). Rodada de 3 ligações em 14/11: todas as respostas e o "cobre oferta" certos. Achado: em 2 das 3 ligações de farmácia a transcrição veio como um bloco só, sem separar quem fala (o texto estava certo, por isso a leitura das respostas acertou). Quando isso acontece (menos de 3 linhas, um só lado, ou menos da metade das linhas da transcrição ao vivo), o painel mostra a transcrição ao vivo. Desligar: `RECORDING_TRANSCRIPTS=off` na api.
-- **Linha do tempo.** O serviço de voz guarda as linhas de log de cada ligação com o tempo desde o início e envia junto com a transcrição para `POST /call-logs`. A tela mostra os passos principais e, num clique, todos.
+- **Linha do tempo.** O serviço de voz guarda as linhas de log de cada ligação com o tempo desde o início e envia junto com a transcrição para `POST /call-logs`. A tela mostra os passos principais e, em um clique, todos.
 - **Privacidade.** Sem login, a lista e os áudios mostram só a família de demonstração (dados sintéticos, vozes da equipe). Com login, cada família vê só as próprias ligações. Transcrição, passos e áudio guardado no Postgres somem depois de `VOICE_TRANSCRIPT_RETENTION_DAYS`; no R2, por regra de ciclo de vida do bucket. Desligar: `RECORD_CALLS=off` no serviço de voz.
 
 ## Dividir ou revezar a conta
@@ -564,7 +604,7 @@ Usamos produtos de patrocinadores do Hack Brasil onde eles resolvem algo do prod
 - Toda a demo usa dados sintéticos. A Dona Maria é uma personagem.
 - Segredos só em variáveis de ambiente, nunca no repositório ([.env.example](.env.example) lista os nomes).
 - Dado de saúde é sensível (LGPD, art. 11). Por isso a pessoa cuidada consente: a família declara no cadastro e ela confirma no primeiro acesso ao app dela, com "Aceito" ou "Não quero". Sem aceite, o Recuidado não liga.
-- Guardamos o mínimo (sem CPF, endereço completo ou diagnóstico, sem áudio). O texto das ligações é apagado depois de 90 dias.
+- Guardamos o mínimo (sem CPF, endereço completo ou diagnóstico). As ligações são gravadas para o [painel das ligações](#painel-das-ligações); transcrição, passos e áudio guardado no Postgres são apagados depois de 90 dias (`VOICE_TRANSCRIPT_RETENTION_DAYS`), e no R2 o áudio expira pela regra de ciclo de vida do bucket. `RECORD_CALLS=off` desliga a gravação.
 - Quem fez o cadastro baixa todos os dados da família ou apaga tudo em Família, Seus dados. O aviso de privacidade está em [/privacidade](https://recuidado.com.br/privacidade). Contato do encarregado de dados: privacidade@recuidado.com.br.
 - O PostHog não recebe nomes de remédio nem transcrições, e o replay das telas esconde todo o texto.
 - A assistente da ligação diz que é uma assistente virtual na primeira frase.
@@ -637,7 +677,7 @@ pnpm lint && pnpm test && pnpm build
 
 ## Deploy
 
-No Coolify, com um recurso para cada parte (web, api, voz, MCP, Asterisk, Postgres e Redis). Cada push na `main` faz o deploy automático. Os detalhes estão em [deploy/README.md](deploy/README.md).
+No Coolify, com um recurso para cada parte (web, api, voz, MCP, Asterisk, Postgres e Redis). Cada push na `main` faz o deploy automático só dos serviços cujos arquivos mudaram (caminhos observados de cada recurso no Coolify); mudar só este README não reinicia nada. Os detalhes estão em [deploy/README.md](deploy/README.md).
 
 ## Licença
 
